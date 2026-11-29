@@ -12,3 +12,8 @@ scratch/
 ideas/
 *.tmp
 *.bak
+
+# Local Texture Pack Media (MP4 / GIF / Ambience Audio — never bloat GitHub)
+packs/media/*
+!packs/media/README.md
+clockity_prefs.json

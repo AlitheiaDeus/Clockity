@@ -1,6 +1,6 @@
-# Clockity 4
+# Clockity 5
 
-> **Ultra on-demand, zero-idle ambient digital clock with minute-boundary sleep, CRT rasterizer, Eco Governor, and decoupled procedural shaders in pure vanilla HTML5/CSS3/JS.**
+> **Lean, zero-idle ambient digital clock with minute-boundary sleep, Eco Governor, and modular Texture Packs in pure vanilla HTML5/CSS3/JS.**
 
 <p align="center">
   <img src="docs/images/clockity_matrix_preview.jpg" alt="Clockity Matrix Rain Ambient Display" width="100%" />
@@ -31,30 +31,36 @@
 
 ---
 
-## Procedural Ambient Backgrounds
+## Procedural Ambient Backgrounds & Texture Packs
 
-- **Matrix Rain**: Screen-space continuous drop streams with calibrated non-ghosting alpha trails.
-- **Cyber Grid**: Retro-futuristic perspective synth grid with diffused vanishing point, upper twilight sky, and corner lighting.
+### Built-In Lean Core (Works Standalone via `file://`)
+- **Pure Solid**: 0 Hz deep sleep (0 bytes of GPU RAM).
+- **Aurora Silk**: Soft ambient glow in your background accent palette.
 - **Starfield**: 3D warp perspective stars shimmering in background accent.
-- **CRT Static**: 240p co-rasterized RF snow with authentic TV scanlines and curved bulb vignette.
-- **Ember Fire & Deep Water**: Fluid, low-rate procedural ambient particles.
-- **Time of Day & Aurora Silk**: Dynamic celestial gradients matching daylight rhythms.
+- **Cyber Grid**: Retro-futuristic perspective synth grid with off-screen vanishing point and data pulses.
+- **Fireflies**: Gentle wandering bioluminescent motes.
+
+### Optional Texture Packs (`./packs/` — Loaded via `python serve.py`)
+- **CRT Static** (`packs/crt-static.js`): 240p co-rasterized RF snow with authentic fisheye barrel scanlines and glass bezel.
+- **Matrix Rain & C-Matrix** (`packs/matrix-rain.js`): 3D parallax cyberspace streams and authentic discrete terminal cmatrix.
+- **Elemental** (`packs/elemental.js`): Time of Day sky, 3D parallax Ember Fire, and 2D shallow-water ripple physics.
+- **Retro Arcade** (`packs/retro-arcade.js`): Pixel Rain, geometric Lasers, and drifting Tetriminos.
 
 ---
 
 ## Quickstart
 
-Clockity runs in any modern browser without a web server or compilation step.
+Clockity 5 works in two modes depending on how you launch it:
 
-### Direct Launch
-Double-click `Clockity4.html` or open it directly in Chrome, Firefox, Safari, or Edge.
+### 1. Standalone (Zero Setup)
+Double-click `Clockity5.html` or open it directly in Chrome, Firefox, Safari, or Edge. You get the full zero-idle clock and all built-in lean backgrounds with zero server required.
 
-### Local Dev Server (Optional)
-If testing with local HTTP server:
+### 2. Full Experience with Texture Packs (Recommended)
+Run the included port-0 launcher (automatically picks a free port and opens your browser):
 ```bash
-python -m http.server 8000
-# open http://localhost:8000/Clockity4.html
+python serve.py
 ```
+To add or remove Texture Packs, edit `packs/manifest.json` or drop your own `.js` pack using `window.ClockityPacks.registerBackground(...)`.
 
 ---
 

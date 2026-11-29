@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "packs": [
+    "crt-static.js",
+    "matrix-rain.js",
+    "elemental.js",
+    "retro-arcade.js",
+    "media-ambience.js"
+  ]
+}

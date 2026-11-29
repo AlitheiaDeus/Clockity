@@ -7,7 +7,7 @@
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="theme-color" id="meta-theme-color" content="#000000">
-    <title>Clockity 4 — On-Demand Ambient Clock</title>
+    <title>Clockity 5 — Lean Ambient Clock + Texture Packs</title>
     <!-- Dynamic Zero-Idle Theme Favicon -->
     <link rel="icon" id="dynamic-favicon" type="image/png">
     <!-- Google Fonts: Orbitron, Inter, JetBrains Mono, Share Tech Mono, Cinzel, Silkscreen, Nixie One -->
@@ -1448,20 +1448,12 @@
             </div>
             <div class="pill-grid grid-3" id="bg-anim-group">
                 <button data-bg="none" class="opt-pill zero-idle selected" title="0 Hz deep sleep">Pure Solid</button>
-                <button data-bg="tod" class="opt-pill high-rate" title="Adaptive celestial sky based on hour of day">Time of Day</button>
                 <button data-bg="aurora" class="opt-pill high-rate">Aurora Silk</button>
                 <button data-bg="stars" class="opt-pill high-rate">Starfield</button>
-                <button data-bg="matrix" class="opt-pill high-rate">Matrix Rain</button>
-                <button data-bg="cmatrix" class="opt-pill high-rate" title="Authentic discrete terminal cmatrix">C-Matrix</button>
-                <button data-bg="pixelrain" class="opt-pill high-rate" title="Minimalist retro pixel droplets">Pixel Rain</button>
-                <button data-bg="lasers" class="opt-pill high-rate" title="Geometric horizontal & vertical laser scans">Lasers</button>
-                <button data-bg="tetriminos" class="opt-pill high-rate" title="Gently drifting rotating polyominos">Tetriminos</button>
-                <button data-bg="fire" class="opt-pill high-rate">Ember Fire</button>
-                <button data-bg="water" class="opt-pill high-rate">Deep Water</button>
-                <button data-bg="static" class="opt-pill high-rate">CRT Static</button>
                 <button data-bg="grid" class="opt-pill high-rate" title="Retro-futuristic perspective synth grid">Cyber Grid</button>
                 <button data-bg="fireflies" class="opt-pill high-rate" title="Gentle wandering bioluminescent fireflies">Fireflies</button>
             </div>
+            <div id="packs-status" style="font-size: 10px; color: #71717a; margin: 0.35rem 0 0.75rem 0;"></div>
 
             <label class="section-label">Shader Parameters</label>
             <div class="studio-slider-row">
@@ -1795,6 +1787,24 @@
             } catch (e) {}
         }
 
+        async function loadServerPreferences() {
+            if (window.location.protocol === 'file:') return;
+            try {
+                const res = await fetch('/api/prefs', { cache: 'no-store' });
+                if (!res.ok) return;
+                const saved = await res.json();
+                if (!saved || typeof saved !== 'object' || Object.keys(saved).length === 0) return;
+                Object.keys(saved).forEach(k => {
+                    if (state[k] !== undefined) state[k] = saved[k];
+                });
+                applyVisuals();
+                applyClockMode();
+                syncDrawerUI();
+                startBgLoop();
+                scheduleNextClockTick();
+            } catch (e) {}
+        }
+
         function savePreferences() {
             try {
                 const subset = {
@@ -1825,7 +1835,15 @@
                     ecoMode: state.ecoMode,
                     hourlyChime: state.hourlyChime
                 };
-                localStorage.setItem('clockity_prefs_v3', JSON.stringify(subset));
+                const payload = JSON.stringify(subset);
+                localStorage.setItem('clockity_prefs_v3', payload);
+                if (window.location.protocol !== 'file:') {
+                    fetch('/api/prefs', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: payload
+                    }).catch(() => {});
+                }
             } catch (e) {}
         }
 
@@ -2265,6 +2283,7 @@
         }
 
         let lastClockTick = 0;
+        let lastClockSecond = -1;
         let lastBgFrame = 0;
         let masterFrames = 0;
         let masterLastSample = performance.now();
@@ -2286,10 +2305,18 @@
                 return;
             }
 
-            // 1. Clock high-frequency tick (~30 FPS target: 32ms)
-            if (needsClockRaf && (ts - lastClockTick >= 32)) {
-                updateClock();
-                lastClockTick = ts;
+            // 1. Clock tick: ~30 FPS when high-precision needed, otherwise 1 Hz wall-clock second sync
+            if (needsClockRaf) {
+                if (ts - lastClockTick >= 32) {
+                    updateClock();
+                    lastClockTick = ts;
+                }
+            } else {
+                const curSec = Math.floor(Date.now() / 1000);
+                if (curSec !== lastClockSecond) {
+                    updateClock();
+                    lastClockSecond = curSec;
+                }
             }
 
             // 2. Procedural canvas background render (~15 FPS target: 66ms)
@@ -2328,6 +2355,8 @@
             if (needsClockRaf || needsBgRaf) {
                 const label = needsClockRaf ? 'High Precision • 30 Hz' : 'Active Visuals • 15 Hz';
                 updateHudRateLabel(label);
+                updateClock();
+                lastClockSecond = Math.floor(Date.now() / 1000);
                 if (!state.masterRafId) {
                     lastClockTick = 0;
                     lastBgFrame = 0;
@@ -2736,36 +2765,93 @@
 
         // ============================================================================
         // [LANDMARK: JS_PROCEDURAL_BG_ENGINE]
-        // Zero-allocation canvas backgrounds (Stars, Matrix rain, Fire, Water, CRT Static)
+        // Lean built-in canvas backgrounds (Stars, Aurora, Cyber Grid, Fireflies)
+        // + ClockityPacks Texture Pack Registry & HTTP Auto-Loader
         // ============================================================================
+        /**
+         * TEXTURE PACK REGISTRY (window.ClockityPacks)
+         * Allows optional drop-in packs in ./packs/ when served via HTTP (python serve.py)
+         */
+        const packRegistry = {
+            backgrounds: new Map(),
+            packCount: 0
+        };
+
+        window.ClockityPacks = {
+            registerBackground(def) {
+                if (!def || !def.id || typeof def.render !== 'function') return;
+                packRegistry.backgrounds.set(def.id, def);
+                const group = document.getElementById('bg-anim-group');
+                if (group && !group.querySelector(`[data-bg="${def.id}"]`)) {
+                    const btn = document.createElement('button');
+                    btn.dataset.bg = def.id;
+                    btn.className = 'opt-pill high-rate';
+                    btn.textContent = def.label || def.id;
+                    if (def.title) btn.title = def.title;
+                    group.appendChild(btn);
+                }
+                if (state.bgAnim === def.id) {
+                    syncDrawerUI();
+                    startBgLoop();
+                }
+            },
+            getBackground(id) {
+                return packRegistry.backgrounds.get(id) || null;
+            },
+            listBackgrounds() {
+                return Array.from(packRegistry.backgrounds.keys());
+            }
+        };
+
+        async function loadTexturePacks() {
+            const statusEl = document.getElementById('packs-status');
+            if (window.location.protocol === 'file:') {
+                if (statusEl) {
+                    statusEl.textContent = 'Standalone mode (file://) • Run python serve.py to unlock Texture Packs';
+                }
+                return;
+            }
+            try {
+                const res = await fetch('./packs/manifest.json', { cache: 'no-store' });
+                if (!res.ok) {
+                    if (statusEl) statusEl.textContent = 'No Texture Packs found in ./packs/';
+                    return;
+                }
+                const manifest = await res.json();
+                const packs = Array.isArray(manifest.packs) ? manifest.packs : [];
+                if (packs.length === 0) {
+                    if (statusEl) statusEl.textContent = 'Texture Packs ready (0 enabled in manifest.json)';
+                    return;
+                }
+                let loaded = 0;
+                await Promise.all(packs.map(src => new Promise((resolve) => {
+                    const script = document.createElement('script');
+                    script.src = `./packs/${src}`;
+                    script.async = true;
+                    script.onload = () => { loaded++; resolve(); };
+                    script.onerror = () => resolve();
+                    document.head.appendChild(script);
+                })));
+                packRegistry.packCount = loaded;
+                if (statusEl) {
+                    statusEl.textContent = `Texture Packs active: ${loaded} loaded (${packRegistry.backgrounds.size} extra backgrounds)`;
+                }
+                syncDrawerUI();
+            } catch (err) {
+                if (statusEl) statusEl.textContent = 'Standalone core active (packs unavailable)';
+            }
+        }
+
         /**
          * LAZY PROCEDURAL BACKGROUND ENGINE (Zero Memory When Disabled)
          */
         let bgState = {
             stars: [],
-            cols: [],
-            embers: [],
-            ripples: [],
             fireflies: [],
             gridPulses: [],
-            cmatrixCols: [],
-            pixelDrops: [],
-            lasers: [],
-            tetriminos: [],
+            gridOffset: 0,
             phase: 0,
-            staticCanvas: null,
-            staticCtx: null,
-            staticImgData: null,
-            staticBuf32: null,
-            staticWarpY: null,
-            staticBezel: null,
-            waterCanvas: null,
-            waterCtx: null,
-            waterImgData: null,
-            waterBuf32: null,
-            waterCurr: null,
-            waterPrev: null,
-            waterDropTimer: 0
+            packStore: {}
         };
 
         function initBgCanvas() {
@@ -2785,9 +2871,17 @@
             const w = bgCanvas.width;
             const h = bgCanvas.height;
 
-            // Lazy Particle / Buffer Allocation
+            // Check if a Texture Pack owns this background
+            const packBg = packRegistry.backgrounds.get(state.bgAnim);
+            if (packBg) {
+                if (typeof packBg.init === 'function') {
+                    packBg.init(bgCtx, w, h, state, bgState.packStore);
+                }
+                return;
+            }
+
+            // Built-in Lean Core Particle / Buffer Allocation
             if (state.bgAnim === 'stars') {
-                // Relativistic Warp-Drive: Stars with continuous 3D coordinates & historical projection
                 bgState.stars = Array.from({ length: 95 }, () => {
                     const z = Math.random() * w;
                     const x = (Math.random() - 0.5) * w * 2.2;
@@ -2798,111 +2892,10 @@
                     const sy = cy + (y / z) * (w * 0.55);
                     return { x, y, z, prevSx: sx, prevSy: sy };
                 });
-            } else if (state.bgAnim === 'matrix') {
-                // 3D Parallax Matrix: Sparser streams distributed across Depth Tiers (0: Far, 1: Mid, 2: Near)
-                const streamCount = Math.max(10, Math.floor(w / 44));
-                bgState.matrixStreams = Array.from({ length: streamCount }, () => {
-                    const depthRoll = Math.random();
-                    const tier = depthRoll < 0.45 ? 0 : (depthRoll < 0.80 ? 1 : 2); // 45% far, 35% mid, 20% near
-                    const cellH = tier === 0 ? 14 : (tier === 1 ? 18 : 24);
-                    const speed = tier === 0 ? (0.22 + Math.random() * 0.16) :
-                                  tier === 1 ? (0.42 + Math.random() * 0.22) :
-                                               (0.70 + Math.random() * 0.35);
-                    return {
-                        tier,
-                        cellH,
-                        x: Math.random() * (w - 24),
-                        row: Math.floor(Math.random() * -30),
-                        speed,
-                        lastRow: -999,
-                        currentChar: ''
-                    };
-                });
-            } else if (state.bgAnim === 'fire') {
-                // 3D Parallax Embers: 3 Depth Planes (Far micro-sparks -> Near heavy glowing cinders)
-                bgState.embers = Array.from({ length: 55 }, () => {
-                    const depthRoll = Math.random();
-                    const tier = depthRoll < 0.50 ? 0 : (depthRoll < 0.82 ? 1 : 2); // 50% far, 32% mid, 18% near
-                    const r = tier === 0 ? (0.8 + Math.random() * 1.2) :
-                              tier === 1 ? (1.8 + Math.random() * 1.6) :
-                                           (3.2 + Math.random() * 2.8);
-                    const vy = tier === 0 ? (0.4 + Math.random() * 0.6) :
-                               tier === 1 ? (0.8 + Math.random() * 1.0) :
-                                            (1.5 + Math.random() * 1.6);
-                    const alpha = tier === 0 ? 0.35 : (tier === 1 ? 0.65 : 1.0);
-                    return {
-                        tier,
-                        x: Math.random() * w,
-                        y: h + Math.random() * 50,
-                        r,
-                        vy,
-                        vx: (Math.random() - 0.5) * (tier === 2 ? 1.2 : 0.6),
-                        alpha
-                    };
-                });
-            } else if (state.bgAnim === 'water') {
-                // 2D Shallow-Water Wave Physics (240x135 isotropic offscreen solver, zero-alloc swap)
-                const ww = 240, wh = 135;
-                const wc = document.createElement('canvas');
-                wc.width = ww;
-                wc.height = wh;
-                bgState.waterCanvas = wc;
-                bgState.waterCtx = wc.getContext('2d');
-                bgState.waterImgData = bgState.waterCtx.createImageData(ww, wh);
-                bgState.waterBuf32 = new Uint32Array(bgState.waterImgData.data.buffer);
-                bgState.waterCurr = new Float32Array(ww * wh);
-                bgState.waterPrev = new Float32Array(ww * wh);
-                bgState.waterDropTimer = 0;
-                // Seed one initial gentle drop
-                const sx = 40 + Math.floor(Math.random() * (ww - 80));
-                const sy = 25 + Math.floor(Math.random() * (wh - 50));
-                bgState.waterPrev[sy * ww + sx] = 1.8;
-            } else if (state.bgAnim === 'static') {
-                const scW = 240, scH = 135;
-                const sc = document.createElement('canvas');
-                sc.width = scW;
-                sc.height = scH;
-                bgState.staticCanvas = sc;
-                bgState.staticCtx = sc.getContext('2d');
-                bgState.staticImgData = bgState.staticCtx.createImageData(scW, scH);
-                bgState.staticBuf32 = new Uint32Array(bgState.staticImgData.data.buffer);
-
-                // Precompute smooth spherical fisheye barrel scanline & super-elliptical bulb bezel LUTs
-                const totalPx = scW * scH;
-                const scanMask = new Float32Array(totalPx);
-                const bezel = new Float32Array(totalPx);
-                const halfW = scW / 2;
-                const halfH = scH / 2;
-                let idx = 0;
-                for (let y = 0; y < scH; y++) {
-                    const ny = (y - halfH) / halfH;
-                    const ny2 = ny * ny;
-                    const ny4 = ny2 * ny2;
-                    for (let x = 0; x < scW; x++) {
-                        const nx = (x - halfW) / halfW;
-                        const nx2 = nx * nx;
-                        const r2 = nx2 + ny2;
-                        // Gentle convex barrel curve (k = 0.12) + smooth sine beam profile (zero moiré)
-                        const srcY = halfH + ny * (1 + 0.12 * r2) * halfH;
-                        scanMask[idx] = 0.5 + 0.5 * Math.sin(srcY * Math.PI);
-                        // Super-elliptical CRT glass corner falloff
-                        const se = nx2 * nx2 + ny4;
-                        if (se <= 0.78) {
-                            bezel[idx] = 1.0;
-                        } else {
-                            const t = Math.min(1.0, (se - 0.78) / 0.52);
-                            bezel[idx] = 1.0 - t * t * (3 - 2 * t);
-                        }
-                        idx++;
-                    }
-                }
-                bgState.staticWarpY = scanMask;
-                bgState.staticBezel = bezel;
             } else if (state.bgAnim === 'grid') {
                 bgState.gridOffset = 0;
                 bgState.gridPulses = [];
             } else if (state.bgAnim === 'fireflies') {
-                // Hotaru (蛍): Gentle wandering bioluminescent motes
                 const count = Math.max(8, Math.round(30 * (state.animDensity || 1)));
                 bgState.fireflies = Array.from({ length: count }, () => {
                     const depth = 0.35 + Math.random() * 0.65;
@@ -2920,79 +2913,6 @@
                         blinkSpeed: 0.018 + Math.random() * 0.025
                     };
                 });
-            } else if (state.bgAnim === 'cmatrix') {
-                // PLN-01: Authentic Terminal C-Matrix
-                const colW = 16;
-                const rowH = 18;
-                const numCols = Math.max(8, Math.floor(w / colW));
-                const maxRows = Math.ceil(h / rowH) + 2;
-                const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz@#$%&*+-=<>';
-                const activeRatio = Math.min(0.95, 0.45 * (state.animDensity || 1));
-                bgState.cmatrixCols = [];
-                for (let c = 0; c < numCols; c++) {
-                    if (Math.random() > activeRatio) continue;
-                    const len = 6 + Math.floor(Math.random() * 14);
-                    bgState.cmatrixCols.push({
-                        x: c * colW,
-                        rowH,
-                        maxRows,
-                        headRow: Math.random() * -maxRows,
-                        speed: 0.22 + Math.random() * 0.35,
-                        length: len,
-                        chars: Array.from({ length: len }, () => chars[Math.floor(Math.random() * chars.length)])
-                    });
-                }
-            } else if (state.bgAnim === 'pixelrain') {
-                // PLN-01: Minimalist Retro Pixel Rain
-                const count = Math.max(15, Math.round(55 * (state.animDensity || 1)));
-                bgState.pixelDrops = Array.from({ length: count }, () => {
-                    const tier = Math.random() < 0.5 ? 0 : (Math.random() < 0.8 ? 1 : 2);
-                    return {
-                        tier,
-                        x: Math.random() * w,
-                        y: Math.random() * h,
-                        w: tier === 0 ? 2 : (tier === 1 ? 3 : 4),
-                        h: tier === 0 ? 8 : (tier === 1 ? 14 : 20),
-                        vy: tier === 0 ? (1.2 + Math.random()) : (tier === 1 ? (2.2 + Math.random() * 1.4) : (3.6 + Math.random() * 1.8)),
-                        alpha: tier === 0 ? 0.32 : (tier === 1 ? 0.62 : 0.92)
-                    };
-                });
-            } else if (state.bgAnim === 'lasers') {
-                // PLN-01: Random Geometric Laser Scans
-                const count = Math.max(3, Math.round(7 * (state.animDensity || 1)));
-                bgState.lasers = Array.from({ length: count }, () => {
-                    const isHoriz = Math.random() < 0.5;
-                    return {
-                        isHoriz,
-                        pos: isHoriz ? Math.random() * h : Math.random() * w,
-                        vel: (Math.random() < 0.5 ? 1 : -1) * (1.8 + Math.random() * 3.4),
-                        thickness: 1 + Math.random() * 1.8,
-                        alpha: 0.35 + Math.random() * 0.55
-                    };
-                });
-            } else if (state.bgAnim === 'tetriminos') {
-                // PLN-01: Gently Drifting Rotating Tetriminos
-                const shapes = [
-                    [[0,0],[1,0],[2,0],[3,0]], // I
-                    [[0,0],[1,0],[0,1],[1,1]], // O
-                    [[1,0],[0,1],[1,1],[2,1]], // T
-                    [[1,0],[2,0],[0,1],[1,1]], // S
-                    [[0,0],[1,0],[1,1],[2,1]], // Z
-                    [[0,0],[0,1],[1,1],[2,1]], // J
-                    [[2,0],[0,1],[1,1],[2,1]]  // L
-                ];
-                const count = Math.max(6, Math.round(14 * (state.animDensity || 1)));
-                bgState.tetriminos = Array.from({ length: count }, () => ({
-                    shape: shapes[Math.floor(Math.random() * shapes.length)],
-                    x: Math.random() * w,
-                    y: Math.random() * h,
-                    vx: (Math.random() - 0.5) * 0.45,
-                    vy: 0.15 + Math.random() * 0.35,
-                    angle: Math.random() * Math.PI * 2,
-                    rotSpeed: (Math.random() - 0.5) * 0.015,
-                    cell: 10 + Math.random() * 10,
-                    alpha: 0.18 + Math.random() * 0.32
-                }));
             }
         }
 
@@ -3007,78 +2927,35 @@
             const h = bgCanvas.height;
             const spd = state.animSpeed || 1.0;
             bgState.phase += 0.02 * spd;
-            const rgb = hexToRgb(state.clockColor);
-            const dateRgb = hexToRgb(state.dateColor);
             const bgRgb = hexToRgb(state.bgColor);
             const bgAccentRgb = hexToRgb(state.bgAccentColor);
 
+            // Delegate to Texture Pack if registered
+            const packBg = packRegistry.backgrounds.get(state.bgAnim);
+            if (packBg) {
+                packBg.render(bgCtx, w, h, state, {
+                    store: bgState.packStore,
+                    phase: bgState.phase,
+                    spd,
+                    bgRgb,
+                    bgAccentRgb,
+                    hexToRgb,
+                    hexToRgba,
+                    reinit: () => initBgCanvas()
+                });
+                return;
+            }
+
             switch (state.bgAnim) {
-                case 'matrix': {
-                    // Semitransparent background wash creates smooth, longer trailing echo
-                    bgCtx.fillStyle = hexToRgba(state.bgColor, 0.11);
-                    bgCtx.fillRect(0, 0, w, h);
-                    const chars = '0123456789ABCDEFﾊﾐﾋｰｳｼﾅﾓﾆｻﾜﾂｵﾘｱﾎ';
-                    const streams = bgState.matrixStreams || [];
-
-                    // 3-Tier Depth Batch Rendering (Far -> Mid -> Near) for 3D Cyberspace Parallax
-                    const tiers = [
-                        { font: '11px monospace', alpha: 0.45 },
-                        { font: '14px monospace', alpha: 0.75 },
-                        { font: 'bold 18px monospace', alpha: 1.00 }
-                    ];
-
-                    for (let t = 0; t < 3; t++) {
-                        bgCtx.font = tiers[t].font;
-                        const a = tiers[t].alpha;
-                        bgCtx.fillStyle = `rgba(${bgAccentRgb.r}, ${bgAccentRgb.g}, ${bgAccentRgb.b}, ${a})`;
-
-                        for (let i = 0; i < streams.length; i++) {
-                            const st = streams[i];
-                            if (st.tier !== t) continue;
-
-                            st.row += st.speed;
-                            const currentRow = Math.floor(st.row);
-                            const charY = currentRow * st.cellH;
-
-                            // Only generate and stamp when entering a fresh integer cell
-                            if (currentRow !== st.lastRow) {
-                                st.lastRow = currentRow;
-                                st.currentChar = chars[Math.floor(Math.random() * chars.length)];
-                            }
-
-                            // Draw character at active head position; past positions naturally echo & fade
-                            if (charY >= 0 && charY <= h + 24) {
-                                bgCtx.fillText(st.currentChar, st.x, charY);
-                            }
-
-                            // When stream completely clears bottom, respawn at a brand-new random screen-space X
-                            if (charY > h + 50) {
-                                st.x = Math.random() * (w - 24);
-                                st.row = -Math.floor(Math.random() * 15);
-                                st.lastRow = -999;
-                                const tierRoll = Math.random();
-                                st.tier = tierRoll < 0.45 ? 0 : (tierRoll < 0.80 ? 1 : 2);
-                                st.cellH = st.tier === 0 ? 14 : (st.tier === 1 ? 18 : 24);
-                                st.speed = st.tier === 0 ? (0.22 + Math.random() * 0.16) :
-                                           st.tier === 1 ? (0.42 + Math.random() * 0.22) :
-                                                           (0.70 + Math.random() * 0.35);
-                            }
-                        }
-                    }
-                    break;
-                }
-
                 case 'stars': {
-                    // Relativistic Warp-Drive Starfield: Hyperbolic acceleration + Proximity speed streaks
                     bgCtx.fillStyle = hexToRgba(state.bgColor, 0.32);
                     bgCtx.fillRect(0, 0, w, h);
                     const cx = w / 2;
                     const cy = h / 2;
 
                     for (const s of bgState.stars) {
-                        // Hyperbolic relativistic speed: accelerates as Z approaches 0
                         const zRatio = s.z / w;
-                        const warpVelocity = 3.5 + Math.pow(1 - zRatio, 2.2) * 16.0;
+                        const warpVelocity = (3.5 + Math.pow(1 - zRatio, 2.2) * 16.0) * spd;
                         s.z -= warpVelocity;
 
                         if (s.z <= 2) {
@@ -3093,7 +2970,6 @@
                         const sx = cx + (s.x / s.z) * (w * 0.55);
                         const sy = cy + (s.y / s.z) * (w * 0.55);
 
-                        // If star projected off-screen, recycle immediately
                         if (sx < -20 || sx > w + 20 || sy < -20 || sy > h + 20) {
                             s.z = w;
                             s.x = (Math.random() - 0.5) * w * 2.2;
@@ -3106,7 +2982,6 @@
                         const depthAlpha = Math.min(1.0, Math.max(0.25, 1 - (s.z / w)));
                         const size = Math.max(0.7, (1 - s.z / w) * 3.4);
 
-                        // Close stars draw genuine relativistic motion laser streaks
                         if (s.z < w * 0.60 && s.prevSx !== undefined) {
                             bgCtx.strokeStyle = `rgba(${bgAccentRgb.r}, ${bgAccentRgb.g}, ${bgAccentRgb.b}, ${depthAlpha.toFixed(2)})`;
                             bgCtx.lineWidth = Math.min(2.5, size * 0.85);
@@ -3115,7 +2990,6 @@
                             bgCtx.lineTo(sx, sy);
                             bgCtx.stroke();
                         } else {
-                            // Distant stars: Pinprick points
                             bgCtx.fillStyle = `rgba(${bgAccentRgb.r}, ${bgAccentRgb.g}, ${bgAccentRgb.b}, ${depthAlpha.toFixed(2)})`;
                             bgCtx.beginPath();
                             bgCtx.arc(sx, sy, size, 0, Math.PI * 2);
@@ -3128,182 +3002,16 @@
                     break;
                 }
 
-                case 'fire': {
-                    bgCtx.clearRect(0, 0, w, h);
-                    // Dancing Campfire Hearth Glow: harmonic multi-sine horizontal/vertical modulation
-                    const t = bgState.phase;
-                    const hearthX = w * (0.5 + 0.08 * Math.sin(t * 1.3) + 0.04 * Math.cos(t * 2.9));
-                    const hearthY = h * 1.05;
-                    const hearthR = Math.max(w * 0.55, h * (0.52 + 0.07 * Math.sin(t * 1.9) + 0.03 * Math.sin(t * 4.1)));
-                    const hearthAlpha = 0.42 + 0.12 * Math.sin(t * 2.3) + 0.06 * Math.cos(t * 5.7);
-                    const hearthGrad = bgCtx.createRadialGradient(hearthX, hearthY, 10, hearthX, hearthY, hearthR);
-                    hearthGrad.addColorStop(0, `rgba(${bgAccentRgb.r}, ${Math.floor(bgAccentRgb.g * 0.55)}, 12, ${hearthAlpha.toFixed(3)})`);
-                    hearthGrad.addColorStop(0.55, `rgba(${bgAccentRgb.r}, ${Math.floor(bgAccentRgb.g * 0.35)}, 8, ${(hearthAlpha * 0.35).toFixed(3)})`);
-                    hearthGrad.addColorStop(1, 'rgba(0,0,0,0)');
-                    bgCtx.fillStyle = hearthGrad;
-                    bgCtx.fillRect(0, 0, w, h);
-
-                    // Sort/render by depth tier: Far (dim, slow, small) -> Near (bright, fast, large)
-                    for (const p of bgState.embers) {
-                        p.y -= p.vy;
-                        p.x += p.vx + Math.sin(bgState.phase + p.y * 0.02) * (p.tier === 2 ? 0.9 : 0.4);
-                        const life = Math.max(0, p.y / h);
-                        bgCtx.beginPath();
-                        bgCtx.arc(p.x, p.y, p.r * life + 0.5, 0, Math.PI * 2);
-                        const finalAlpha = Math.min(1, p.alpha * life * 1.35);
-                        bgCtx.fillStyle = `rgba(${bgAccentRgb.r}, ${bgAccentRgb.g}, ${bgAccentRgb.b}, ${finalAlpha.toFixed(2)})`;
-                        bgCtx.fill();
-                        if (p.y < -15) {
-                            p.y = h + 20;
-                            p.x = Math.random() * w;
-                            const depthRoll = Math.random();
-                            p.tier = depthRoll < 0.50 ? 0 : (depthRoll < 0.82 ? 1 : 2);
-                            p.r = p.tier === 0 ? (0.8 + Math.random() * 1.2) :
-                                  p.tier === 1 ? (1.8 + Math.random() * 1.6) :
-                                                 (3.2 + Math.random() * 2.8);
-                            p.vy = p.tier === 0 ? (0.4 + Math.random() * 0.6) :
-                                   p.tier === 1 ? (0.8 + Math.random() * 1.0) :
-                                                  (1.5 + Math.random() * 1.6);
-                            p.alpha = p.tier === 0 ? 0.35 : (p.tier === 1 ? 0.65 : 1.0);
-                        }
-                    }
-                    break;
-                }
-
-                case 'water': {
-                    if (!bgState.waterCanvas || !bgState.waterCurr || !bgState.waterPrev) {
-                        initBgCanvas();
-                    }
-                    if (!bgState.waterCanvas) break;
-
-                    const ww = 240, wh = 135;
-                    let curr = bgState.waterCurr;
-                    let prev = bgState.waterPrev;
-                    const buf = bgState.waterBuf32;
-
-                    // Occasional raindrop impulse scaled by Density & Speed
-                    bgState.waterDropTimer -= spd * (state.animDensity || 1);
-                    if (bgState.waterDropTimer <= 0) {
-                        const dx = 10 + Math.floor(Math.random() * (ww - 20));
-                        const dy = 10 + Math.floor(Math.random() * (wh - 20));
-                        const amp = 1.4 + Math.random() * 0.9;
-                        const cIdx = dy * ww + dx;
-                        prev[cIdx] += amp;
-                        prev[cIdx - 1] += amp * 0.5;
-                        prev[cIdx + 1] += amp * 0.5;
-                        prev[cIdx - ww] += amp * 0.5;
-                        prev[cIdx + ww] += amp * 0.5;
-                        bgState.waterDropTimer = 18 + Math.random() * 34;
-                    }
-
-                    // 2D Wave Equation Solver + Glassy Slope Shading
-                    const ar = bgAccentRgb.r, ag = bgAccentRgb.g, ab = bgAccentRgb.b;
-                    const br = bgRgb.r, bgVal = bgRgb.g, bb = bgRgb.b;
-                    const basePx = (255 << 24) | (bb << 16) | (bgVal << 8) | br;
-                    buf.fill(basePx);
-
-                    for (let y = 1; y < wh - 1; y++) {
-                        const row = y * ww;
-                        for (let x = 1; x < ww - 1; x++) {
-                            const idx = row + x;
-                            // 8-neighbor isotropic stencil (0.35 ortho + 0.15 diag) for circular ripples
-                            const ortho = prev[idx - 1] + prev[idx + 1] + prev[idx - ww] + prev[idx + ww];
-                            const diag = prev[idx - ww - 1] + prev[idx - ww + 1] + prev[idx + ww - 1] + prev[idx + ww + 1];
-                            const val = (ortho * 0.35 + diag * 0.15 - curr[idx]) * 0.984;
-                            curr[idx] = val;
-
-                            // Surface slope + crest illumination
-                            const slope = (curr[idx + 1] - curr[idx - 1]) + (curr[idx + ww] - curr[idx - ww]);
-                            const light = Math.min(1.0, Math.max(0.0, slope * 0.55 + Math.abs(val) * 0.35));
-                            if (light > 0.01) {
-                                const r = Math.min(255, br + (ar - br) * light) | 0;
-                                const g = Math.min(255, bgVal + (ag - bgVal) * light) | 0;
-                                const b = Math.min(255, bb + (ab - bb) * light) | 0;
-                                buf[idx] = (255 << 24) | (b << 16) | (g << 8) | r;
-                            }
-                        }
-                    }
-
-                    // Swap heightfield buffers (zero allocation)
-                    bgState.waterCurr = prev;
-                    bgState.waterPrev = curr;
-
-                    bgState.waterCtx.putImageData(bgState.waterImgData, 0, 0);
-                    bgCtx.clearRect(0, 0, w, h);
-                    bgCtx.imageSmoothingEnabled = true;
-                    bgCtx.imageSmoothingQuality = 'high';
-                    bgCtx.drawImage(bgState.waterCanvas, 0, 0, w, h);
-                    break;
-                }
-
                 case 'aurora': {
                     bgCtx.clearRect(0, 0, w, h);
                     const x1 = w * (0.5 + 0.35 * Math.cos(bgState.phase * 0.6));
                     const y1 = h * (0.5 + 0.35 * Math.sin(bgState.phase * 0.45));
                     const g = bgCtx.createRadialGradient(x1, y1, 20, x1, y1, Math.max(w, h) * 0.6);
-                    g.addColorStop(0, hexToRgba(state.clockColor, 0.22));
-                    g.addColorStop(0.35, hexToRgba(state.bgAccentColor, 0.28));
-                    g.addColorStop(0.7, hexToRgba(state.dateColor, 0.09));
+                    g.addColorStop(0, hexToRgba(state.bgAccentColor, 0.34));
+                    g.addColorStop(0.55, hexToRgba(state.bgAccentColor, 0.12));
                     g.addColorStop(1, 'rgba(0,0,0,0)');
                     bgCtx.fillStyle = g;
                     bgCtx.fillRect(0, 0, w, h);
-                    break;
-                }
-
-                case 'tod': {
-                    const now = new Date();
-                    const hr = now.getHours() + now.getMinutes() / 60;
-                    let topCol = '#010308', botCol = '#060c18';
-                    if (hr >= 5 && hr < 8) {
-                        topCol = '#120924'; botCol = '#3b1c32';
-                    } else if (hr >= 8 && hr < 17) {
-                        topCol = '#041428'; botCol = '#0b2b4c';
-                    } else if (hr >= 17 && hr < 20) {
-                        topCol = '#14071e'; botCol = '#331327';
-                    }
-                    const grad = bgCtx.createLinearGradient(0, 0, 0, h);
-                    grad.addColorStop(0, topCol);
-                    grad.addColorStop(1, botCol);
-                    bgCtx.fillStyle = grad;
-                    bgCtx.fillRect(0, 0, w, h);
-                    break;
-                }
-
-                case 'static': {
-                    if (!bgState.staticCanvas || !bgState.staticCtx || !bgState.staticBuf32 || !bgState.staticWarpY) {
-                        initBgCanvas();
-                    }
-                    if (!bgState.staticCanvas) break;
-
-                    const buf = bgState.staticBuf32;
-                    const scanMask = bgState.staticWarpY;
-                    const bezel = bgState.staticBezel;
-                    const totalPx = buf.length;
-                    const ar = bgAccentRgb.r, ag = bgAccentRgb.g, ab = bgAccentRgb.b;
-                    const br = bgRgb.r, bgVal = bgRgb.g, bb = bgRgb.b;
-
-                    // Direct Co-Rasterization with Smooth Fisheye Barrel Curvature & Super-Elliptical Bezel
-                    for (let idx = 0; idx < totalPx; idx++) {
-                        const bz = bezel[idx];
-                        if (bz <= 0.01) {
-                            buf[idx] = (255 << 24) | (bb << 16) | (bgVal << 8) | br;
-                            continue;
-                        }
-                        const beam = 0.15 + 0.85 * scanMask[idx];
-                        const n = Math.random();
-                        const base = n > 0.40 ? (n * 0.42) : (n * 0.15);
-                        const spark = (n > 0.94 ? 18 : 0);
-                        const intensity = base * beam * bz;
-                        const r = Math.min(255, (br + (ar - br) * intensity + spark * beam * bz)) | 0;
-                        const g = Math.min(255, (bgVal + (ag - bgVal) * intensity + spark * beam * bz)) | 0;
-                        const b = Math.min(255, (bb + (ab - bb) * intensity + spark * beam * bz)) | 0;
-                        buf[idx] = (255 << 24) | (b << 16) | (g << 8) | r;
-                    }
-                    bgState.staticCtx.putImageData(bgState.staticImgData, 0, 0);
-
-                    bgCtx.clearRect(0, 0, w, h);
-                    bgCtx.imageSmoothingEnabled = false;
-                    bgCtx.drawImage(bgState.staticCanvas, 0, 0, w, h);
                     break;
                 }
 
@@ -3311,17 +3019,12 @@
                     bgCtx.fillStyle = hexToRgba(state.bgColor, 0.95);
                     bgCtx.fillRect(0, 0, w, h);
 
-                    // Off-Screen Horizon: Vanishing point sits above the top of the viewport
-                    // Guarantees zero focal hotspot / zero burn-in risk across the visible screen
                     const horizonY = -h * 0.28;
-                    bgState.gridOffset = ((bgState.gridOffset || 0) + 0.65) % 32;
-
-                    // Gentle horizontal anti-burn drift of the off-screen vanishing point
+                    bgState.gridOffset = ((bgState.gridOffset || 0) + 0.65 * spd) % 32;
                     const driftOffset = Math.sin(bgState.phase * 0.15) * 18;
                     const cx = w / 2 + driftOffset;
                     const totalDepth = h - horizonY;
 
-                    // 1. Flat, steady perspective fan ribs
                     const numLines = Math.floor(w / 45) + 16;
                     bgCtx.strokeStyle = `rgba(${bgAccentRgb.r}, ${bgAccentRgb.g}, ${bgAccentRgb.b}, 0.22)`;
                     bgCtx.lineWidth = 1.3;
@@ -3333,7 +3036,6 @@
                         bgCtx.stroke();
                     }
 
-                    // 2. Flat, predictable horizontal crossbars scrolling smoothly toward camera
                     for (let y = bgState.gridOffset; y < totalDepth; y += 32) {
                         const ratio = Math.pow(y / totalDepth, 1.85);
                         const basePy = horizonY + ratio * totalDepth;
@@ -3348,7 +3050,6 @@
                         bgCtx.stroke();
                     }
 
-                    // 3. Heartbeat Snap Pulses: random data packet surges racing down perspective lines
                     if (!bgState.gridPulses) bgState.gridPulses = [];
                     if (bgState.gridPulses.length < 6 && Math.random() < 0.04) {
                         const maxVisibleIdx = Math.max(4, Math.floor(w / 140));
@@ -3362,7 +3063,7 @@
 
                     for (let p = bgState.gridPulses.length - 1; p >= 0; p--) {
                         const pulse = bgState.gridPulses[p];
-                        pulse.progress += pulse.speed;
+                        pulse.progress += pulse.speed * spd;
                         if (pulse.progress - pulse.length > 1.05) {
                             bgState.gridPulses.splice(p, 1);
                             continue;
@@ -3387,7 +3088,6 @@
                         bgCtx.stroke();
                     }
 
-                    // 4. Subtle ambient horizon glow fanning downward from top boundary
                     const topGlow = bgCtx.createLinearGradient(0, 0, 0, h * 0.35);
                     topGlow.addColorStop(0, `rgba(${bgAccentRgb.r}, ${bgAccentRgb.g}, ${bgAccentRgb.b}, 0.18)`);
                     topGlow.addColorStop(1, 'rgba(0,0,0,0)');
@@ -3400,22 +3100,19 @@
                     bgCtx.clearRect(0, 0, w, h);
                     const fireflies = bgState.fireflies || [];
                     for (const f of fireflies) {
-                        // Relaxed Brownian drift (yuru yuru yukkuri)
                         f.angle += (Math.random() - 0.5) * 0.09;
-                        const speed = (0.18 + 0.14 * f.depth);
+                        const speed = (0.18 + 0.14 * f.depth) * spd;
                         f.vx = f.vx * 0.92 + Math.cos(f.angle) * speed * 0.08;
                         f.vy = f.vy * 0.92 + Math.sin(f.angle) * speed * 0.08;
                         f.x += f.vx;
                         f.y += f.vy;
 
-                        // Soft viewport wrap-around
                         if (f.x < -20) f.x = w + 20;
                         else if (f.x > w + 20) f.x = -20;
                         if (f.y < -20) f.y = h + 20;
                         else if (f.y > h + 20) f.y = -20;
 
-                        // Organic asynchronous fade-blink
-                        f.blinkPhase += f.blinkSpeed;
+                        f.blinkPhase += f.blinkSpeed * spd;
                         const glow = Math.pow(0.5 + 0.5 * Math.sin(f.blinkPhase), 2.2);
                         if (glow < 0.02) continue;
 
@@ -3423,116 +3120,15 @@
                         const haloAlpha = (0.22 * glow * f.depth).toFixed(3);
                         const coreAlpha = (0.90 * glow * f.depth).toFixed(3);
 
-                        // Outer soft halo
                         bgCtx.beginPath();
                         bgCtx.arc(f.x, f.y, r * 3.4, 0, Math.PI * 2);
                         bgCtx.fillStyle = `rgba(${bgAccentRgb.r}, ${bgAccentRgb.g}, ${bgAccentRgb.b}, ${haloAlpha})`;
                         bgCtx.fill();
 
-                        // Bright bioluminescent core
                         bgCtx.beginPath();
                         bgCtx.arc(f.x, f.y, r, 0, Math.PI * 2);
                         bgCtx.fillStyle = `rgba(${bgAccentRgb.r}, ${bgAccentRgb.g}, ${bgAccentRgb.b}, ${coreAlpha})`;
                         bgCtx.fill();
-                    }
-                    break;
-                }
-
-                case 'cmatrix': {
-                    bgCtx.clearRect(0, 0, w, h);
-                    bgCtx.font = 'bold 15px monospace';
-                    const chars = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz@#$%&*+-=<>';
-                    const cols = bgState.cmatrixCols || [];
-                    for (const col of cols) {
-                        col.headRow += col.speed * spd;
-                        const headIdx = Math.floor(col.headRow);
-
-                        // Occasional in-place character mutation
-                        if (Math.random() < 0.18) {
-                            const mIdx = Math.floor(Math.random() * col.length);
-                            col.chars[mIdx] = chars[Math.floor(Math.random() * chars.length)];
-                        }
-
-                        for (let i = 0; i < col.length; i++) {
-                            const r = headIdx - i;
-                            const py = r * col.rowH;
-                            if (py < -20 || py > h + 20) continue;
-                            if (i === 0) {
-                                // Crisp bright lead glyph
-                                bgCtx.fillStyle = 'rgba(255, 255, 255, 0.92)';
-                            } else {
-                                // Discrete stepped terminal brightness decay
-                                const stepAlpha = Math.max(0.08, 1.0 - (i / col.length));
-                                bgCtx.fillStyle = `rgba(${bgAccentRgb.r}, ${bgAccentRgb.g}, ${bgAccentRgb.b}, ${stepAlpha.toFixed(2)})`;
-                            }
-                            bgCtx.fillText(col.chars[i], col.x, py);
-                        }
-
-                        if ((headIdx - col.length) > col.maxRows) {
-                            col.headRow = -Math.floor(Math.random() * 12);
-                        }
-                    }
-                    break;
-                }
-
-                case 'pixelrain': {
-                    bgCtx.clearRect(0, 0, w, h);
-                    const drops = bgState.pixelDrops || [];
-                    for (const d of drops) {
-                        d.y += d.vy * spd;
-                        bgCtx.fillStyle = `rgba(${bgAccentRgb.r}, ${bgAccentRgb.g}, ${bgAccentRgb.b}, ${d.alpha})`;
-                        bgCtx.fillRect(d.x, d.y, d.w, d.h);
-                        if (d.y > h + 24) {
-                            d.y = -24;
-                            d.x = Math.random() * w;
-                        }
-                    }
-                    break;
-                }
-
-                case 'lasers': {
-                    bgCtx.fillStyle = hexToRgba(state.bgColor, 0.22);
-                    bgCtx.fillRect(0, 0, w, h);
-                    const lasers = bgState.lasers || [];
-                    for (const l of lasers) {
-                        l.pos += l.vel * spd;
-                        bgCtx.fillStyle = `rgba(${bgAccentRgb.r}, ${bgAccentRgb.g}, ${bgAccentRgb.b}, ${l.alpha.toFixed(2)})`;
-                        if (l.isHoriz) {
-                            if (l.pos < 0 || l.pos > h) l.vel *= -1;
-                            bgCtx.fillRect(0, l.pos, w, l.thickness);
-                        } else {
-                            if (l.pos < 0 || l.pos > w) l.vel *= -1;
-                            bgCtx.fillRect(l.pos, 0, l.thickness, h);
-                        }
-                    }
-                    break;
-                }
-
-                case 'tetriminos': {
-                    bgCtx.clearRect(0, 0, w, h);
-                    const pieces = bgState.tetriminos || [];
-                    for (const p of pieces) {
-                        p.x += p.vx * spd;
-                        p.y += p.vy * spd;
-                        p.angle += p.rotSpeed * spd;
-
-                        if (p.y > h + 60) { p.y = -60; p.x = Math.random() * w; }
-                        if (p.x < -60) p.x = w + 60;
-                        else if (p.x > w + 60) p.x = -60;
-
-                        bgCtx.save();
-                        bgCtx.translate(p.x, p.y);
-                        bgCtx.rotate(p.angle);
-                        bgCtx.fillStyle = `rgba(${bgAccentRgb.r}, ${bgAccentRgb.g}, ${bgAccentRgb.b}, ${p.alpha.toFixed(2)})`;
-                        bgCtx.strokeStyle = `rgba(${bgAccentRgb.r}, ${bgAccentRgb.g}, ${bgAccentRgb.b}, ${Math.min(0.85, p.alpha * 1.8).toFixed(2)})`;
-                        bgCtx.lineWidth = 1.2;
-                        for (const [bx, by] of p.shape) {
-                            const rx = (bx - 1.5) * p.cell;
-                            const ry = (by - 0.5) * p.cell;
-                            bgCtx.fillRect(rx, ry, p.cell - 2, p.cell - 2);
-                            bgCtx.strokeRect(rx, ry, p.cell - 2, p.cell - 2);
-                        }
-                        bgCtx.restore();
                     }
                     break;
                 }
@@ -3915,9 +3511,12 @@
             });
         });
 
-        // Backgrounds
-        document.querySelectorAll('#bg-anim-group .opt-pill').forEach(btn => {
-            btn.addEventListener('click', () => {
+        // Backgrounds (delegated so dynamically loaded Texture Packs work automatically)
+        const bgAnimGroup = document.getElementById('bg-anim-group');
+        if (bgAnimGroup) {
+            bgAnimGroup.addEventListener('click', (e) => {
+                const btn = e.target.closest('.opt-pill[data-bg]');
+                if (!btn) return;
                 const chosen = btn.dataset.bg;
                 if (state.ecoMode && chosen !== 'none') {
                     state.ecoMode = false;
@@ -3932,7 +3531,7 @@
                 savePreferences();
                 showToast(`Background: ${btn.textContent}`);
             });
-        });
+        }
 
         // Themes
         document.querySelectorAll('#theme-group .opt-pill').forEach(btn => {
@@ -4421,14 +4020,28 @@
         if (resetBtn) {
             resetBtn.addEventListener('click', () => {
                 localStorage.removeItem('clockity_prefs_v3');
-                location.reload();
+                if (window.location.protocol !== 'file:') {
+                    fetch('/api/prefs', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: '{}'
+                    }).catch(() => {}).finally(() => location.reload());
+                } else {
+                    location.reload();
+                }
             });
         }
 
-        if (document.readyState === 'loading') {
-            document.addEventListener('DOMContentLoaded', initApp);
-        } else {
+        async function bootClockity() {
             initApp();
+            await loadServerPreferences();
+            loadTexturePacks();
+        }
+
+        if (document.readyState === 'loading') {
+            document.addEventListener('DOMContentLoaded', bootClockity);
+        } else {
+            bootClockity();
         }
     </script>
 </body>
